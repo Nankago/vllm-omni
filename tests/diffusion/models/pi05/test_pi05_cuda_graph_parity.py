@@ -221,7 +221,9 @@ def test_optimized_path_matches_eager(outputs, pipeline, num_views, num_steps):
 @pytest.mark.parametrize("pipeline", ["bfloat16"], indirect=True, scope="module")
 @torch.no_grad()
 def test_cuda_graph_replays_updated_weights(pipeline):
-    """Replay the three graphs captured at fixture setup across an in-place A→B→A update."""
+    """Set PI05_RELOAD_METHOD=load_weights to exercise a reload-capable pipeline."""
+    method = os.environ.get("PI05_RELOAD_METHOD", "copy_")
+    assert method in ("copy_", "load_weights")
     model = pipeline.model
     graphs = model.cuda_graphs
     assert graphs is not None and model.paligemma_with_expert.fused_kernels
@@ -266,7 +268,11 @@ def test_cuda_graph_replays_updated_weights(pipeline):
         return chunk
 
     def update(value):
-        param.copy_(value)
+        if method == "load_weights":
+            filled = pipeline.load_weights(iter([(key, value.cpu())]))
+            assert filled == {f"model.{key}"}, f"Pipeline did not report loading {key}: {filled}"
+        else:
+            param.copy_(value)
         assert model.get_parameter(key) is param and param.data_ptr() == address
         assert torch.equal(param, value)
 
@@ -276,16 +282,17 @@ def test_cuda_graph_replays_updated_weights(pipeline):
         update(original + 4.0)
         eager_b = fused_eager()
         rel, absolute = error(eager_b, eager_a)
-        print(f"{key} + 4, eager B vs A: rel L2={rel:.8g}, max abs={absolute:.8g}")
+        print(f"{method} {key} + 4, eager B vs A: rel L2={rel:.8g}, max abs={absolute:.8g}")
         assert rel > 10 * max_rel and absolute > 10 * max_abs, "The eager control must distinguish stale weights"
         replay("B", eager_b)
-    finally:
         update(original)
-
-    restored_eager = fused_eager()
-    restored_graph = replay("restored A", restored_eager)
-    assert torch.equal(restored_eager, eager_a)
-    assert torch.equal(restored_graph, graph_a)
+        restored_eager = fused_eager()
+        restored_graph = replay("restored A", restored_eager)
+        assert torch.equal(restored_eager, eager_a)
+        assert torch.equal(restored_graph, graph_a)
+    finally:
+        # Keep the shared fixture usable even if the candidate loader fails.
+        param.copy_(original)
 
 
 def test_reported_deterministic_failing_case_for_regression(pipeline):

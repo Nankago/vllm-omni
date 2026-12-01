@@ -64,3 +64,56 @@ Transformers tokenizer produced the same IDs as native SentencePiece with BOS
 and right padding. There are 134 live tokens out of 200. The SHA256 of the
 padded little-endian int64 IDs is
 `2cd68a49df9313ae16aca84fda9b79f0a64a4a98d430a684b298fba9578ae7c5`.
+
+## Pipeline loader on the same graph baseline
+
+The in-place test passed in two independent H100 runs with the values above.
+The final BF16 parity module also passed all 25 tests, including this regression
+and the other cases sharing its fixture. A separate process used the real candidate `Pi05Pipeline.load_weights` in a separate
+checkout. It passed the checkpoint key `action_out_proj.bias` and a CPU tensor
+through an iterator on each update. The loader returned
+`{"model.action_out_proj.bias"}` for B and for restored A. The test also read
+back the live tensor after both calls. The object and address stayed fixed.
+
+| Pipeline loader stage | Graph vs fused eager, relative L2 | Max absolute | Embed / prefix / denoise replays |
+| --- | ---: | ---: | --- |
+| A | 0 | 0 | 1 / 1 / 4 |
+| B | 0 | 0 | 1 / 1 / 4 |
+| A restored | 0 | 0 | 1 / 1 / 4 |
+
+The eager B/A difference was again 13.702938 relative L2 and 6.4315199 maximum
+absolute. Both restored chunks matched initial A bit for bit. All three original
+CUDA Graph handles continued replaying across both loader calls.
+
+The candidate came from [#11466 at e8e1ab7](https://github.com/vllm-project/vllm-omni/pull/11466/commits/e8e1ab73170aac693c724889405a9b6624d7d22b).
+Its full diff failed `git apply --check` on the #8202 baseline, at
+`pipeline_pi05.py:95` (constructor around tokenizer, model and graph setup),
+`diffusion_worker.py:1165`, `async_omni.py:1817` and
+`weight_transfer_api.py:106` (hunk positions in the candidate's base).
+The single pipeline loader hunk applied cleanly. The source of both
+`Pi05Pipeline.load_weights` and its delegated `Pi05ForActionPrediction.load_weights`
+matched the candidate byte for byte. This exercise covers a streamed tensor at
+the model loader entry point. The WTE server, transport and worker lifecycle
+were outside the run.
+
+Run the following from this branch, with the checkpoint and GPU environment
+from the preceding section. The hunk coordinates refer to the pinned diff.
+
+```bash
+loader=e8e1ab73170aac693c724889405a9b6624d7d22b
+pipe=vllm_omni/diffusion/models/pi/pi05/pipeline_pi05.py
+git worktree add --detach ../pi05-loader-check HEAD
+cd ../pi05-loader-check
+git fetch --depth=3 https://github.com/aoshen02/vllm-omni.git "$loader"
+git diff --no-ext-diff --diff-algorithm=myers -U3 "$loader~2" "$loader" -- "$pipe" |
+  awk '/^@@ / { seen=1; keep=($2=="-180,10") } !seen || keep' > ../pi05-loader-only.patch
+git apply --check ../pi05-loader-only.patch && git apply ../pi05-loader-only.patch
+PI05_RELOAD_METHOD=load_weights python -m pytest -o addopts= -vs \
+  tests/diffusion/models/pi05/test_pi05_cuda_graph_parity.py::test_cuda_graph_replays_updated_weights
+```
+
+The [generic graph proposal #11129 at 8089902](https://github.com/vllm-project/vllm-omni/pull/11129/commits/80899027e5035f0f8edf784d5c90ba6c39a0553e)
+passes `model.actions_from_noise` to `build_denoise_graph_runner` under
+`diffusion_use_graph`. It captures the prefix and whole denoise loop together
+after the noise draw. It was inspected in source. All H100 replay counts here
+belong to #8202's three-region implementation.
