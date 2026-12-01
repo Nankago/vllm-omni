@@ -47,6 +47,7 @@ pytestmark = [
 ]
 
 MODEL_PATH = os.environ.get("PI05_PARITY_MODEL_PATH", "lerobot/pi05_base")
+PI05_BASE_REVISION = "22c30e5b34f9e7ab738b1b34fc2fc5ecfe2d28f0"
 DTYPES = os.environ.get("PI05_CUDA_GRAPH_PARITY_DTYPES", "float32,bfloat16").split(",")
 DEPLOY_CONFIG = Path(__file__).parents[4] / "vllm_omni" / "deploy" / "pi05.yaml"
 
@@ -72,7 +73,8 @@ def _resolve_checkpoint_dir() -> str:
         return MODEL_PATH
     from huggingface_hub import snapshot_download
 
-    return snapshot_download(repo_id=MODEL_PATH, repo_type="model")
+    revision = PI05_BASE_REVISION if MODEL_PATH == "lerobot/pi05_base" else None
+    return snapshot_download(repo_id=MODEL_PATH, repo_type="model", revision=revision)
 
 
 def _deploy_model_config() -> dict:
@@ -214,6 +216,76 @@ def test_optimized_path_matches_eager(outputs, pipeline, num_views, num_steps):
         f"optimized path moved the chunk by rel L2 {rel:.3e}, max |diff| {abs_diff:.3e}; "
         f"allowed {max_rel:.1e}, {max_abs:.1e}"
     )
+
+
+@pytest.mark.parametrize("pipeline", ["bfloat16"], indirect=True, scope="module")
+@torch.no_grad()
+def test_cuda_graph_replays_updated_weights(pipeline):
+    """Replay the three graphs captured at fixture setup across an in-place A→B→A update."""
+    model = pipeline.model
+    graphs = model.cuda_graphs
+    assert graphs is not None and model.paligemma_with_expert.fused_kernels
+    inputs = pipeline.processor.build_model_inputs(_robot_obs(pipeline.config, num_views=3, seed=0))
+    num_steps = 4
+    max_rel, max_abs = TOLERANCE[torch.bfloat16]
+    key = "action_out_proj.bias"
+    param = model.get_parameter(key)
+    address = param.data_ptr()
+    original = param.detach().clone()
+
+    def captured_regions():
+        return (graphs._embed_prefix.graph, graphs._prefix_forward.graph, graphs._denoise_step.graph)
+
+    captured = captured_regions()
+
+    def sample():
+        # _sample resets the noise generator and copies the result off the GPU.
+        chunk = _sample(model, inputs, num_steps, seed=26)
+        assert chunk.shape == (1, pipeline.config.chunk_size, pipeline.config.max_action_dim)
+        assert torch.isfinite(chunk).all()
+        return chunk
+
+    def fused_eager():
+        with _path(model, graphs=None, fused_kernels=True):
+            return sample()
+
+    def error(actual, reference):
+        diff = actual.double() - reference.double()
+        return (diff.norm() / reference.double().norm()).item(), diff.abs().max().item()
+
+    def replay(stage, reference):
+        assert model.cuda_graphs is graphs and captured_regions() == captured
+        before = graphs.num_replays.copy()
+        chunk = sample()
+        counts = graphs.num_replays - before
+        rel, absolute = error(chunk, reference)
+        print(f"{stage} graph vs fused eager: rel L2={rel:.8g}, max abs={absolute:.8g}, replays={dict(counts)}")
+        assert counts == {"embed_prefix": 1, "prefix_forward": 1, "denoise_step": num_steps}
+        assert captured_regions() == captured
+        assert rel <= max_rel and absolute <= max_abs
+        return chunk
+
+    def update(value):
+        param.copy_(value)
+        assert model.get_parameter(key) is param and param.data_ptr() == address
+        assert torch.equal(param, value)
+
+    eager_a = fused_eager()
+    graph_a = replay("A", eager_a)
+    try:
+        update(original + 4.0)
+        eager_b = fused_eager()
+        rel, absolute = error(eager_b, eager_a)
+        print(f"{key} + 4, eager B vs A: rel L2={rel:.8g}, max abs={absolute:.8g}")
+        assert rel > 10 * max_rel and absolute > 10 * max_abs, "The eager control must distinguish stale weights"
+        replay("B", eager_b)
+    finally:
+        update(original)
+
+    restored_eager = fused_eager()
+    restored_graph = replay("restored A", restored_eager)
+    assert torch.equal(restored_eager, eager_a)
+    assert torch.equal(restored_graph, graph_a)
 
 
 def test_reported_deterministic_failing_case_for_regression(pipeline):
